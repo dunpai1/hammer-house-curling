@@ -47,7 +47,11 @@ function copyTree(source: string, target: string) {
 try {
   checkOutput(output);
   checkOutput(realDestination(output));
-  rmSync(output, { recursive: true, force: true });
+  // The grader mounts the output directory, so only remove its contents.
+  mkdirSync(output, { recursive: true });
+  for (const name of readdirSync(output)) {
+    rmSync(join(output, name), { recursive: true, force: true });
+  }
   for (const name of ['game', 'screenshots']) copyTree(join(root, name), join(output, name));
   const dossier = await buildDossier(output, caps);
   writeFileSync(join(output, 'dossier.json'), dossier);

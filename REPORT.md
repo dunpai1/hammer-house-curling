@@ -141,3 +141,218 @@ buildDossier: screenshots/ holds no image: the first is the cover
 ## 复盘
 
 本单最容易出错的是把官方库已编码的 JSON 字节再次序列化，导致两次哈希虽相同，封面字段却无法读取。
+
+## 2026-12-29 修复 grader 的 run_completes 失败
+
+旧版对输出目录本身调用 `rmSync`，普通目录会被替换，挂载点会报 EBUSY。新版保留原有的路径和真实路径检查，先用 `mkdirSync` 确保目录存在，再逐项删除目录内容。复制、写入官方库返回的字节及失败时的错误处理保持原样。
+
+### 回归测试
+
+从项目根目录执行，指定的 Node 为 v24.22.1。两条测试命令均退出 0。
+
+```sh
+NODE=/opt/pirten-codex/workspace/tools-node/node
+"$NODE" tests/run.mjs
+"$NODE" tests/packaging.mjs
+```
+
+```text
+ok 1 - elastic collision conserves momentum and energy
+ok 2 - opposite curls mirror each other, straight draw stops at button
+ok 3 - sweeping reduces friction and curl in proportion to intensity
+ok 4 - pointer sweeping requires speed and position ahead of the stone
+ok 5 - hog line, collision exception and complete exit at every boundary
+ok 6 - takeout ejects the rival and leaves the shooter in play
+ok 7 - only closer stones score, including a stone touching the house
+ok 8 - scoring side leads next end, blank keeps hammer
+ok 9 - 12 deliveries alternate, end waits, hammer rotates on actual score
+ok 10 - regulation win, one extra end, tied finish and extra-end win
+ok 11 - AI draws to button, guards a lead and takes out an exposed rival
+ok 12 - AI targets and deliveries stay legal across all three error ranges
+ok 13 - AI sweeping creates a trail and pause freezes motion
+ok 14 - all four demo states are deterministic, populated and frozen
+14 tests passed
+ok - preserved output inode and removed stale file and directory
+ok - copied game and screenshots byte-for-byte and wrote dossier.json
+```
+
+新增测试在临时项目中预置旧文件和含文件的旧子目录，打包期间保持原目录文件描述符打开，防止删除重建后复用 inode。它还核对两个目录的相对路径与文件字节，并解析 dossier 检查封面。用旧入口运行同一测试时退出 1，断言原文为
+
+```text
+AssertionError [ERR_ASSERTION]: output directory was replaced
+
+403913 !== 403909
+```
+
+用 `/opt/node22/bin/node --experimental-strip-types tests/packaging.mjs` 补测也退出 0。
+
+```text
+(node:25) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+ok - preserved output inode and removed stale file and directory
+ok - copied game and screenshots byte-for-byte and wrote dossier.json
+```
+
+### 从 / 启动与两次打包
+
+仓库的 `screenshots/` 只有 `.gitkeep`。以下成功用例只在临时副本添加与上次验证相同的 1×1 PNG，哈希仅对应此样本。准备命令在项目根目录执行，后续各段沿用同一个 T。本次临时目录为 `/tmp/hammer-run.uLyr5Pc5`。
+
+```sh
+T=$(mktemp -d /tmp/hammer-run.XXXXXXXX)
+export T NODE
+mkdir -p "$T/bot" "$T/output"
+cp -R main.ts package.json game vendor screenshots "$T/bot/"
+printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' | base64 --decode > "$T/bot/screenshots/cover.png"
+(
+set -eu
+export MAKEFUN_OUTPUT_DIR="$T/output"
+cd /
+mkdir -p "$T/output/stale-dir"
+touch "$T/output/stale.tmp" "$T/output/stale-dir/old"
+exec 3<"$T/output"
+printf 'cwd=%s\n' "$PWD"
+stat -Lc 'before=%d:%i' /proc/self/fd/3
+"$NODE" "$T/bot/main.ts"
+printf 'exit=%s\n' "$?"
+stat -Lc 'after=%d:%i' "$T/output"
+test "$T/output" -ef /proc/self/fd/3
+test ! -e "$T/output/stale.tmp"
+test ! -e "$T/output/stale-dir"
+test -s "$T/output/dossier.json"
+diff -r "$T/bot/game" "$T/output/game"
+diff -r "$T/bot/screenshots" "$T/output/screenshots"
+echo 'PASS: same directory, stale entries gone, game and screenshots match'
+cp "$T/output/dossier.json" "$T/first.json"
+)
+```
+
+```text
+cwd=/
+before=33:403633
+exit=0
+after=33:403633
+PASS: same directory, stale entries gone, game and screenshots match
+```
+
+再次写入旧内容，重跑后比较两轮 dossier。两次 `diff -r` 和 `cmp` 均无差异。
+
+```sh
+(
+set -eu
+export MAKEFUN_OUTPUT_DIR="$T/output"
+cd /
+mkdir "$T/output/stale-dir"
+touch "$T/output/stale.tmp" "$T/output/stale-dir/old"
+"$NODE" "$T/bot/main.ts"
+printf 'exit=%s\n' "$?"
+test ! -e "$T/output/stale.tmp"
+test ! -e "$T/output/stale-dir"
+diff -r "$T/bot/game" "$T/output/game"
+diff -r "$T/bot/screenshots" "$T/output/screenshots"
+cd "$T"
+sha256sum first.json output/dossier.json
+cmp first.json output/dossier.json
+echo 'PASS: identical dossier bytes'
+)
+```
+
+```text
+exit=0
+bd5c762f6eefc6dda4cee9cdb8e11d77d6ed51025e69d0b88b92de440c564828  first.json
+bd5c762f6eefc6dda4cee9cdb8e11d77d6ed51025e69d0b88b92de440c564828  output/dossier.json
+PASS: identical dossier bytes
+```
+
+### 真实 tmpfs 挂载点
+
+在独立挂载命名空间运行 `unshare --user --map-root-user --mount bash "$T/mounted.sh"`。脚本用 `mount -t tmpfs -o size=16m tmpfs "$T/output"` 建立可写挂载点，预置陈旧文件和子目录，从 `/` 执行 `MAKEFUN_OUTPUT_DIR="$T/output" "$NODE" "$T/bot/main.ts"`，记录退出码、设备号和 inode。旧版原始输出为
+
+```text
+/tmp/hammer-run.uLyr5Pc5/output is a mountpoint
+cwd=/ before=47:1
+Cannot package Hammer House Curling into /tmp/hammer-run.uLyr5Pc5/output
+, Unknown error: Device or resource busy '/tmp/hammer-run.uLyr5Pc5/output'
+exit=1 after=47:1
+same directory: yes
+```
+
+仅替换副本中的 `main.ts` 后，脚本退出 0，旧内容消失，dossier 非空。
+
+```text
+/tmp/hammer-run.uLyr5Pc5/output is a mountpoint
+cwd=/ before=47:1
+exit=0 after=47:1
+same directory: yes
+```
+
+### Node v22.14.0 复测 grader 路径
+
+用临时根目录、独立网络和挂载命名空间模拟 grader。只读挂载项目到 `/bot`，把可写 tmpfs 挂到 `/output`。chroot 从 `/` 启动，限时 10 秒。以下命令在本机 Linux 运行。
+
+```sh
+cat > "$T/grader.sh" <<'SH'
+set -eu
+J="$T/jail"
+NODE22=/opt/node22/bin/node
+mkdir -p "$J/bot" "$J/output"
+cp -L --parents $(ldd "$NODE22" | awk '$3 ~ /^\// {print $3} $1 ~ /^\// {print $1}') "$J"
+touch "$J/node"
+mount --bind "$NODE22" "$J/node"
+mount --bind "$T/bot" "$J/bot"
+mount -o remount,bind,ro "$J/bot"
+mount -t tmpfs -o size=16m tmpfs "$J/output"
+findmnt -n -o FSTYPE,OPTIONS -M "$J/bot" | cut -d, -f1
+findmnt -n -o FSTYPE,OPTIONS -M "$J/output" | cut -d, -f1
+mkdir "$J/output/stale-dir"
+touch "$J/output/stale.tmp" "$J/output/stale-dir/old"
+exec 3<"$J/output"
+stat -Lc 'before=%d:%i' /proc/self/fd/3
+MAKEFUN_OUTPUT_DIR=/output timeout 10s /usr/sbin/chroot "$J" /node --experimental-strip-types /bot/main.ts
+printf 'exit=%s\n' "$?"
+stat -Lc 'after=%d:%i' "$J/output"
+test "$J/output" -ef /proc/self/fd/3
+test ! -e "$J/output/stale.tmp"
+test ! -e "$J/output/stale-dir"
+diff -r "$T/bot/game" "$J/output/game"
+diff -r "$T/bot/screenshots" "$J/output/screenshots"
+cmp "$T/first.json" "$J/output/dossier.json"
+echo 'PASS: /bot read-only, /output mounted, same inode, stale entries gone, identical output'
+SH
+unshare --user --map-root-user --mount --net bash "$T/grader.sh"
+```
+
+```text
+tmpfs ro
+tmpfs rw
+before=49:1
+(node:34) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+exit=0
+after=49:1
+PASS: /bot read-only, /output mounted, same inode, stale entries gone, identical output
+```
+
+### 保护路径与失败处理
+
+在另一独立副本中把 `alias` 链接到 `bot/game`。逐项设置 `MAKEFUN_OUTPUT_DIR="$PWD/$path"` 后运行 `"$NODE" bot/main.ts`，检查退出码、错误原因和保护文件，汇总输出为
+
+```text
+bot exit=1 Refusing to clear the project or its parent directory
+. exit=1 Refusing to clear the project or its parent directory
+bot/game exit=1 Output overlaps a project source: game
+bot/screenshots/new exit=1 Output overlaps a project source: screenshots
+alias exit=1 Output overlaps a project source: game
+alias/new exit=1 Output overlaps a project source: game
+PASS: protected paths unchanged
+```
+
+另对不存在的输出路径运行 `MAKEFUN_OUTPUT_DIR="$T/new/out" "$NODE" "$T/bot/main.ts"`，用 `cmp` 核对输出。随后在项目根目录运行 `MAKEFUN_OUTPUT_DIR="$T/empty-cover" "$NODE" main.ts`，确认无封面时仍退出 1，未写 dossier。
+
+```text
+PASS: created missing output and matched first.json
+Cannot package Hammer House Curling into /tmp/hammer-run.uLyr5Pc5/empty-cover
+buildDossier: screenshots/ holds no image: the first is the cover
+exit=1
+```
+
+真实挂载点已在本机验证。未调用 make.fun 服务端，未用正式游戏截图打包。正式运行前仍需按项目约定补入真实截图。
